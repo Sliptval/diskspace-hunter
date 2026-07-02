@@ -1,0 +1,448 @@
+#!/usr/bin/env bash
+#
+# dsh — DiskSpace Hunter
+# Hunt down the files and directories eating your disk space.
+#
+# https://github.com/Sliptval/diskspace-hunter
+# License: MIT
+
+set -euo pipefail
+
+readonly VERSION="1.0.0"
+
+# ---------------------------------------------------------------------------
+# defaults
+# ---------------------------------------------------------------------------
+TARGET="."
+TOP=10
+SHOW_FILES=true
+SHOW_DIRS=true
+MIN_BYTES=0
+JSON_MODE=false
+USE_COLOR=true
+ONE_FS=false
+DEPTH=""
+EXCLUDES=()
+DIRS_RAW=""
+
+TERM_COLS=110
+TOTAL_BYTES=""
+DF_LINE=""
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+die() { printf 'dsh: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  cat <<'EOF'
+dsh — DiskSpace Hunter
+
+Find the largest files and directories under a path and print a readable
+report, or JSON for scripting.
+
+USAGE:
+  dsh [OPTIONS] [PATH]
+
+OPTIONS:
+  -n, --top N          how many entries to show per table (default: 10)
+  -f, --files-only     only hunt files
+  -d, --dirs-only      only hunt directories
+  -m, --min-size SIZE  ignore entries smaller than SIZE (e.g. 500K, 100M, 2G)
+      --depth N        limit recursion depth for the directories table
+  -e, --exclude PAT    skip paths containing PAT (repeatable)
+  -x, --one-fs         stay on one filesystem (do not cross mount points)
+  -j, --json           machine-readable JSON on stdout
+      --no-color       disable colors (also honours the NO_COLOR env var)
+  -h, --help           show this help
+  -V, --version        show version
+
+EXAMPLES:
+  dsh /var                       # 10 biggest dirs + files under /var
+  dsh -n 20 -m 100M /home        # top 20, nothing smaller than 100 MiB
+  dsh -e node_modules -e .git .  # ignore the usual noise
+  dsh --json /var | jq '.files[0].path'
+EOF
+}
+
+# repeat a (possibly multibyte) character N times
+repeat() {
+  local out="" i
+  for (( i = 0; i < $2; i++ )); do out+="$1"; done
+  printf '%s' "$out"
+}
+
+# pad/truncate to an exact display width; $3 = r for right-align
+pad() {
+  local s=$1 w=$2 align=${3:-l}
+  if (( ${#s} > w )); then
+    s="…${s: -$(( w - 1 ))}"
+  fi
+  local sp=$(( w - ${#s} ))
+  if [[ $align == r ]]; then
+    printf '%s%s' "$(repeat ' ' "$sp")" "$s"
+  else
+    printf '%s%s' "$s" "$(repeat ' ' "$sp")"
+  fi
+}
+
+human_size() {
+  awk -v b="$1" 'BEGIN {
+    split("B KiB MiB GiB TiB PiB", u, " ")
+    i = 1
+    while (b >= 1024 && i < 6) { b /= 1024; i++ }
+    if (i == 1) printf "%d %s", b, u[i]
+    else        printf "%.1f %s", b, u[i]
+  }'
+}
+
+# "500K" / "100M" / "2G" / plain bytes -> bytes
+parse_size() {
+  local s=${1^^} mult=1
+  [[ $s =~ ^([0-9]+(\.[0-9]+)?)([KMGT])?I?B?$ ]] || die "invalid size: '$1' (try 500K, 100M, 2G)"
+  case ${BASH_REMATCH[3]:-} in
+    K) mult=1024 ;;
+    M) mult=$(( 1024 ** 2 )) ;;
+    G) mult=$(( 1024 ** 3 )) ;;
+    T) mult=$(( 1024 ** 4 )) ;;
+  esac
+  awk -v n="${BASH_REMATCH[1]}" -v m="$mult" 'BEGIN { printf "%d", n * m }'
+}
+
+json_escape() {
+  local s=$1
+  s=${s//\\/\\\\}
+  s=${s//\"/\\\"}
+  s=${s//$'\t'/\\t}
+  s=${s//$'\n'/\\n}
+  s=${s//$'\r'/\\r}
+  printf '%s' "$s"
+}
+
+init_colors() {
+  if $USE_COLOR && [[ -t 1 ]] && ! $JSON_MODE; then
+    C_RESET=$'\e[0m'  C_BOLD=$'\e[1m'  C_DIM=$'\e[2m'
+    C_RED=$'\e[31m'   C_YEL=$'\e[33m'  C_GRN=$'\e[32m'  C_CYN=$'\e[36m'
+  else
+    C_RESET="" C_BOLD="" C_DIM="" C_RED="" C_YEL="" C_GRN="" C_CYN=""
+  fi
+}
+
+# pick a color for a size: big = red, medium = yellow, small = green
+size_color() {
+  local bytes=$1
+  if   (( bytes >= 1024 ** 3 ));       then printf '%s' "$C_RED"
+  elif (( bytes >= 100 * 1024 ** 2 )); then printf '%s' "$C_YEL"
+  else                                      printf '%s' "$C_GRN"
+  fi
+}
+
+percent_of() {
+  awk -v a="$1" -v b="$2" 'BEGIN { printf "%.1f%%", (b > 0 ? a * 100 / b : 0) }'
+}
+
+make_bar() {
+  local bytes=$1 max=$2 width=$3 filled=0
+  (( max > 0 )) && filled=$(( (bytes * width + max / 2) / max ))
+  (( filled > width )) && filled=$width
+  (( bytes > 0 && filled == 0 )) && filled=1
+  printf '%s%s%s%s%s' \
+    "$(size_color "$bytes")" "$(repeat '█' "$filled")" "$C_RESET" \
+    "$C_DIM$(repeat '░' $(( width - filled )))" "$C_RESET"
+}
+
+# ---------------------------------------------------------------------------
+# argument parsing
+# ---------------------------------------------------------------------------
+need_value() { [[ $# -ge 2 && -n ${2:-} ]] || die "option $1 needs a value"; }
+
+parse_args() {
+  while (( $# )); do
+    case $1 in
+      -n|--top)
+        need_value "$@"
+        [[ $2 =~ ^[0-9]+$ && $2 -gt 0 ]] || die "--top expects a positive number, got '$2'"
+        TOP=$2; shift 2 ;;
+      -f|--files-only) SHOW_DIRS=false; shift ;;
+      -d|--dirs-only)  SHOW_FILES=false; shift ;;
+      -m|--min-size)
+        need_value "$@"
+        MIN_BYTES=$(parse_size "$2"); shift 2 ;;
+      --depth)
+        need_value "$@"
+        [[ $2 =~ ^[0-9]+$ ]] || die "--depth expects a number, got '$2'"
+        DEPTH=$2; shift 2 ;;
+      -e|--exclude)
+        need_value "$@"
+        EXCLUDES+=("$2"); shift 2 ;;
+      -x|--one-fs)   ONE_FS=true; shift ;;
+      -j|--json)     JSON_MODE=true; shift ;;
+      --no-color)    USE_COLOR=false; shift ;;
+      -h|--help)     usage; exit 0 ;;
+      -V|--version)  printf 'dsh (DiskSpace Hunter) %s\n' "$VERSION"; exit 0 ;;
+      --) shift; (( $# )) && TARGET=$1; break ;;
+      -*) die "unknown option: $1 (see --help)" ;;
+      *)  TARGET=$1; shift ;;
+    esac
+  done
+
+  $SHOW_FILES || $SHOW_DIRS || die "both --files-only and --dirs-only given, nothing left to do"
+  [[ -n ${NO_COLOR:-} ]] && USE_COLOR=false
+
+  # normalise the target path
+  while [[ $TARGET == */ && $TARGET != / ]]; do TARGET=${TARGET%/}; done
+  [[ -e $TARGET ]] || die "no such path: $TARGET"
+  [[ -d $TARGET ]] || die "not a directory: $TARGET"
+  [[ -r $TARGET ]] || die "cannot read: $TARGET (try sudo?)"
+}
+
+# ---------------------------------------------------------------------------
+# scanning
+# ---------------------------------------------------------------------------
+scan_files() {
+  local -a args=("$TARGET")
+  $ONE_FS && args+=(-xdev)
+  local pat
+  for pat in ${EXCLUDES[@]+"${EXCLUDES[@]}"}; do
+    args+=(! -path "*${pat}*")
+  done
+  args+=(-type f)
+  (( MIN_BYTES > 0 )) && args+=(-size +"$(( MIN_BYTES - 1 ))c")
+
+  find "${args[@]}" -printf '%s\t%TY-%Tm-%Td %TH:%TM\t%p\n' 2>/dev/null \
+    | sort -t $'\t' -k1,1rn | head -n "$TOP" || true
+}
+
+# fills the TOTAL_BYTES and DIRS_RAW globals (must not run in a subshell)
+scan_dirs() {
+  local -a args=(--block-size=1)
+  $ONE_FS && args+=(-x)
+  [[ -n $DEPTH ]] && args+=(--max-depth="$DEPTH")
+  local pat
+  for pat in ${EXCLUDES[@]+"${EXCLUDES[@]}"}; do
+    args+=(--exclude="*${pat}*")
+  done
+
+  local tmp
+  tmp=$(mktemp "${TMPDIR:-/tmp}/dsh.XXXXXX")
+  trap 'rm -f "$tmp"' RETURN
+
+  du "${args[@]}" -- "$TARGET" 2>/dev/null | sort -t $'\t' -k1,1rn > "$tmp" || true
+
+  TOTAL_BYTES=$(awk -F '\t' -v root="$TARGET" '$2 == root { print $1; exit }' "$tmp")
+
+  DIRS_RAW=$(awk -F '\t' -v root="$TARGET" -v min="$MIN_BYTES" -v top="$TOP" '
+    $2 != root && $1 >= min { print; if (++c >= top) exit }
+  ' "$tmp")
+}
+
+read_disk_info() {
+  DF_LINE=$(df --block-size=1 --output=source,size,used,avail,pcent -- "$TARGET" 2>/dev/null | tail -n 1) || DF_LINE=""
+}
+
+# ---------------------------------------------------------------------------
+# pretty output
+# ---------------------------------------------------------------------------
+render_table() {
+  local title=$1 kind=$2 raw=$3
+
+  local w_idx=3 w_size=10 w_bar=22 w_pct=6 w_date=16
+  local -a widths
+  if [[ $kind == files ]]; then
+    widths=("$w_idx" "$w_size" "$w_bar" "$w_pct" "$w_date" 0)
+  else
+    widths=("$w_idx" "$w_size" "$w_bar" "$w_pct" 0)
+  fi
+
+  local n=${#widths[@]} fixed=0 i
+  for (( i = 0; i < n - 1; i++ )); do fixed=$(( fixed + widths[i] )); done
+  local w_path=$(( TERM_COLS - fixed - 3 * (n - 1) - 4 ))
+  (( w_path < 24 )) && w_path=24
+  widths[n-1]=$w_path
+
+  border() { # $1 left  $2 junction  $3 right
+    local out=$1 j
+    for j in "${!widths[@]}"; do
+      out+=$(repeat '─' $(( widths[j] + 2 )))
+      (( j < n - 1 )) && out+=$2
+    done
+    printf '%s%s%s%s\n' "$C_DIM" "$out" "$3" "$C_RESET"
+  }
+
+  printf '%s\n' "${C_BOLD}${C_CYN}▸ ${title}${C_RESET}"
+
+  if [[ -z $raw ]]; then
+    printf '%s  (nothing matched)%s\n\n' "$C_DIM" "$C_RESET"
+    return
+  fi
+
+  border '┌' '┬' '┐'
+
+  # header row
+  local sep="${C_DIM}│${C_RESET}"
+  if [[ $kind == files ]]; then
+    printf '%s %s %s %s %s %s %s %s %s %s %s %s %s\n' \
+      "$sep" "$(pad '#' "$w_idx" r)" "$sep" "$(pad 'SIZE' "$w_size" r)" \
+      "$sep" "$(pad 'USAGE' "$w_bar")" "$sep" "$(pad '%' "$w_pct" r)" \
+      "$sep" "$(pad 'MODIFIED' "$w_date")" "$sep" "$(pad 'PATH' "$w_path")" "$sep"
+  else
+    printf '%s %s %s %s %s %s %s %s %s %s %s\n' \
+      "$sep" "$(pad '#' "$w_idx" r)" "$sep" "$(pad 'SIZE' "$w_size" r)" \
+      "$sep" "$(pad 'USAGE' "$w_bar")" "$sep" "$(pad '%' "$w_pct" r)" \
+      "$sep" "$(pad 'PATH' "$w_path")" "$sep"
+  fi
+
+  border '├' '┼' '┤'
+
+  local max="" idx=0 bytes date path line
+  while IFS= read -r line; do
+    [[ -z $line ]] && continue
+    if [[ $kind == files ]]; then
+      IFS=$'\t' read -r bytes date path <<< "$line"
+    else
+      IFS=$'\t' read -r bytes path <<< "$line"
+      date=""
+    fi
+    [[ -z $max ]] && max=$bytes
+    idx=$(( idx + 1 ))
+
+    local col hum pct bar
+    col=$(size_color "$bytes")
+    hum=$(human_size "$bytes")
+    pct=$(percent_of "$bytes" "$max")
+    bar=$(make_bar "$bytes" "$max" "$w_bar")
+
+    if [[ $kind == files ]]; then
+      printf '%s %s %s %s%s%s %s %s %s %s %s %s%s%s %s %s %s\n' \
+        "$sep" "${C_DIM}$(pad "$idx" "$w_idx" r)${C_RESET}" \
+        "$sep" "$col" "$(pad "$hum" "$w_size" r)" "$C_RESET" \
+        "$sep" "$bar" \
+        "$sep" "$(pad "$pct" "$w_pct" r)" \
+        "$sep" "$C_DIM" "$(pad "$date" "$w_date")" "$C_RESET" \
+        "$sep" "$(pad "$path" "$w_path")" "$sep"
+    else
+      printf '%s %s %s %s%s%s %s %s %s %s %s %s %s\n' \
+        "$sep" "${C_DIM}$(pad "$idx" "$w_idx" r)${C_RESET}" \
+        "$sep" "$col" "$(pad "$hum" "$w_size" r)" "$C_RESET" \
+        "$sep" "$bar" \
+        "$sep" "$(pad "$pct" "$w_pct" r)" \
+        "$sep" "$(pad "$path" "$w_path")" "$sep"
+    fi
+  done <<< "$raw"
+
+  border '└' '┴' '┘'
+  printf '\n'
+}
+
+render_header() {
+  printf '%s🗂  DiskSpace Hunter%s %sv%s%s\n' "$C_BOLD" "$C_RESET" "$C_DIM" "$VERSION" "$C_RESET"
+  printf '%sPath:%s %s\n' "$C_DIM" "$C_RESET" "$TARGET"
+
+  if [[ -n $DF_LINE ]]; then
+    local fs size used avail pcent
+    read -r fs size used avail pcent <<< "$DF_LINE"
+    printf '%sDisk:%s %s — %s%s%s used of %s (%s%s%s), %s free\n' \
+      "$C_DIM" "$C_RESET" "$fs" \
+      "$(size_color "$used")" "$(human_size "$used")" "$C_RESET" \
+      "$(human_size "$size")" "$C_BOLD" "$pcent" "$C_RESET" \
+      "$(human_size "$avail")"
+  fi
+
+  if [[ -n $TOTAL_BYTES ]]; then
+    printf '%sScanned:%s %s under %s\n' "$C_DIM" "$C_RESET" "$(human_size "$TOTAL_BYTES")" "$TARGET"
+  fi
+  printf '\n'
+}
+
+# ---------------------------------------------------------------------------
+# JSON output
+# ---------------------------------------------------------------------------
+emit_json() {
+  local files_raw=$1 dirs_raw=$2
+  local out first line bytes date path
+
+  out="{"
+  out+=$'\n'"  \"tool\": \"dsh\","
+  out+=$'\n'"  \"version\": \"$VERSION\","
+  out+=$'\n'"  \"generated\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\","
+  out+=$'\n'"  \"path\": \"$(json_escape "$TARGET")\","
+
+  if [[ -n $DF_LINE ]]; then
+    local fs size used avail pcent
+    read -r fs size used avail pcent <<< "$DF_LINE"
+    out+=$'\n'"  \"disk\": {"
+    out+=$'\n'"    \"filesystem\": \"$(json_escape "$fs")\","
+    out+=$'\n'"    \"total_bytes\": $size,"
+    out+=$'\n'"    \"used_bytes\": $used,"
+    out+=$'\n'"    \"available_bytes\": $avail,"
+    out+=$'\n'"    \"used_percent\": ${pcent%\%}"
+    out+=$'\n'"  },"
+  fi
+
+  if [[ -n $TOTAL_BYTES ]]; then
+    out+=$'\n'"  \"scanned_bytes\": $TOTAL_BYTES,"
+  fi
+
+  if $SHOW_DIRS; then
+    out+=$'\n'"  \"directories\": ["
+    first=true
+    while IFS= read -r line; do
+      [[ -z $line ]] && continue
+      IFS=$'\t' read -r bytes path <<< "$line"
+      $first || out+=","
+      first=false
+      out+=$'\n'"    { \"path\": \"$(json_escape "$path")\", \"size_bytes\": $bytes, \"size_human\": \"$(human_size "$bytes")\" }"
+    done <<< "$dirs_raw"
+    out+=$'\n'"  ]"
+    $SHOW_FILES && out+=","
+  fi
+
+  if $SHOW_FILES; then
+    out+=$'\n'"  \"files\": ["
+    first=true
+    while IFS= read -r line; do
+      [[ -z $line ]] && continue
+      IFS=$'\t' read -r bytes date path <<< "$line"
+      $first || out+=","
+      first=false
+      out+=$'\n'"    { \"path\": \"$(json_escape "$path")\", \"size_bytes\": $bytes, \"size_human\": \"$(human_size "$bytes")\", \"modified\": \"$date\" }"
+    done <<< "$files_raw"
+    out+=$'\n'"  ]"
+  fi
+
+  out+=$'\n'"}"
+  printf '%s\n' "$out"
+}
+
+# ---------------------------------------------------------------------------
+# main
+# ---------------------------------------------------------------------------
+main() {
+  parse_args "$@"
+  init_colors
+
+  if [[ -t 1 ]]; then
+    TERM_COLS=$(tput cols 2>/dev/null || echo 110)
+    (( TERM_COLS < 80 ))  && TERM_COLS=80
+    (( TERM_COLS > 150 )) && TERM_COLS=150
+  fi
+
+  [[ -t 2 ]] && printf 'Scanning %s — this may take a moment on large trees…\n' "$TARGET" >&2
+
+  local files_raw=""
+  read_disk_info
+  $SHOW_DIRS  && scan_dirs
+  $SHOW_FILES && files_raw=$(scan_files)
+
+  if $JSON_MODE; then
+    emit_json "$files_raw" "$DIRS_RAW"
+    return
+  fi
+
+  render_header
+  $SHOW_DIRS  && render_table "Largest directories (top $TOP)" dirs  "$DIRS_RAW"
+  $SHOW_FILES && render_table "Largest files (top $TOP)"       files "$files_raw"
+  printf '%sDone in %ss. Tip: dsh --json | jq for scripting.%s\n' "$C_DIM" "$SECONDS" "$C_RESET"
+}
+
+main "$@"
